@@ -33,7 +33,6 @@ module ::TzApproval
   DEFAULT_PROFILE_PREFIX = "tz"
   SS_PROFILE_PREFIX = "ss"
   SECOND_LINE_PROFILE_PREFIX = "second_line"
-  SOLVED_TABLE_NAME = "discourse_solved_solved_topics"
   PROFILE_CACHE_KEY = "profiles_v2"
   NOTIFICATION_TYPE_ID = 167
   PROFILE_PREFIX_REGEXP = /\A[a-z0-9_]+\z/
@@ -528,19 +527,21 @@ module ::TzApproval
   end
 
   def self.solution_status(topic)
-    solved_row = solved_topic_row(topic)
-    answer_post_id = solved_row&.dig("answer_post_id")
+    solved_enabled = topic.respond_to?(:topic_answers) && SiteSetting.solved_enabled
+    answer = topic.topic_answers.order(created_at: :desc, id: :desc).first if solved_enabled
+    answer_post_id = answer&.answer_post_id
     has_solution = answer_post_id.present?
     solution_post = has_solution ? Post.find_by(id: answer_post_id) : nil
-    solution_marker = User.find_by(id: solved_row["accepter_user_id"]) if solved_row
+    solution_marker = answer&.accepter
     solution_author = User.find_by(id: solution_post.user_id) if solution_post
 
     {
-      can_set_solution: category_solved_enabled?(topic) && (has_solution || topic_has_reply?(topic)),
+      can_set_solution:
+        solved_enabled && category_solved_enabled?(topic) && (has_solution || topic_has_reply?(topic)),
       has_solution: has_solution,
       solution: {
         post_id: answer_post_id,
-        marked_at: solved_row&.dig("created_at"),
+        marked_at: answer&.created_at,
         marked_by: {
           id: solution_marker&.id,
           username: solution_marker&.username,
@@ -551,29 +552,6 @@ module ::TzApproval
         },
       },
     }
-  end
-
-  def self.solved_topic_row(topic)
-    return nil unless ActiveRecord::Base.connection.data_source_exists?(SOLVED_TABLE_NAME)
-
-    sql =
-      ActiveRecord::Base.sanitize_sql_array(
-        [
-          <<~SQL,
-            SELECT answer_post_id, accepter_user_id, created_at
-            FROM #{SOLVED_TABLE_NAME}
-            WHERE topic_id = ?
-            LIMIT 1
-          SQL
-          topic.id.to_i,
-        ],
-      )
-
-    ActiveRecord::Base.connection
-      .exec_query(sql)
-      .first
-  rescue ActiveRecord::NoDatabaseError, ActiveRecord::StatementInvalid
-    nil
   end
 
   def self.category_solved_enabled?(topic)

@@ -117,6 +117,70 @@ RSpec.describe TzApproval::StatusController do
     )
   end
 
+  describe "интеграция с Discourse Solved" do
+    let(:solved_topic) { Fabricate(:solved_topic, topic:) }
+    let(:reply) { Fabricate(:post, topic:, post_number: 2) }
+
+    before do
+      skip "Нужен Discourse Solved с TopicAnswer" unless defined?(DiscourseSolved::TopicAnswer)
+      SiteSetting.solved_enabled = true
+      category.custom_fields[DiscourseSolved::ENABLE_ACCEPTED_ANSWERS_CUSTOM_FIELD] = "true"
+      category.save_custom_fields
+    end
+
+    def topic_status
+      get "/approvals/topic-id/#{topic.id}/#{token}.json"
+      expect(response.status).to eq(200)
+      response.parsed_body
+    end
+
+    it "сохраняет все поля одобрений при принятии и снятии решения" do
+      approve_profile(topic, "tz")
+      initial = topic_status
+      expect(initial).to include(
+        "tz_approved" => true,
+        "has_solution" => false,
+        "can_set_solution" => false,
+      )
+      approvals = initial.except("can_set_solution", "has_solution", "solution")
+
+      at = 1.hour.ago.change(usec: 0)
+      answer = Fabricate(:topic_answer, solved_topic:, post: reply, created_at: at)
+      body = topic_status
+      expect(body).to include(approvals.merge("has_solution" => true, "can_set_solution" => true))
+      expect(body["solution"]).to eq(
+        "post_id" => reply.id,
+        "marked_at" => at.utc.iso8601(3),
+        "marked_by" => answer.accepter.slice(:id, :username),
+        "post_author" => reply.user.slice(:id, :username),
+      )
+
+      answer.destroy!
+      expect(topic_status).to eq(initial.merge("can_set_solution" => true))
+    end
+
+    it "выбирает последнее решение по времени принятия, при равенстве - по большему ID отметки" do
+      at = 1.hour.ago.change(usec: 0)
+      other = Fabricate(:post, topic:, post_number: 3)
+      Fabricate(:topic_answer, solved_topic:, post: reply, created_at: at)
+      second = Fabricate(:topic_answer, solved_topic:, post: other, created_at: at - 1.minute)
+
+      expect(topic_status.dig("solution", "post_id")).to eq(reply.id)
+      second.update!(created_at: at)
+      expect(topic_status.dig("solution", "post_id")).to eq(other.id)
+      second.destroy!
+      expect(topic_status.dig("solution", "post_id")).to eq(reply.id)
+    end
+
+    it "не показывает сохраненное решение при отключенном Solved" do
+      initial = topic_status
+      Fabricate(:topic_answer, solved_topic:, post: reply)
+      SiteSetting.solved_enabled = false
+
+      expect(topic_status).to eq(initial)
+    end
+  end
+
   it "adds author lock state only inside profile approvals" do
     topic.custom_fields["tz_author_approval_locked"] = true
     topic.save_custom_fields(true)
